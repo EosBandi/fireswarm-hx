@@ -1,0 +1,16 @@
+[Unit]
+Description=HX711 Weight Sensor MAVLink Bridge
+After=network.target
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/hx711
+ExecStart=/usr/bin/python3 /home/pi/hx711/hx711_mavlink.py
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
