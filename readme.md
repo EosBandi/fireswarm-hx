@@ -14,14 +14,27 @@ Raspberry Pi program for DASA that reads weight from an HX711 load cell amplifie
 
 ## Installation
 
+### 1. Install the HX711 C library and Python binding
+
+Pre-compiled binaries for Raspberry Pi (armhf/aarch64, Python 3.11) are included in the `lib/` directory.
+
 ```bash
-pip install -r requirements.txt
+sudo bash install_hx711_lib.sh
+```
+
+This installs:
+- `libhx711.so` to `/usr/local/lib/` (the C library that handles timing-critical GPIO)
+- `HX711.cpython-311-arm-linux-gnueabihf.so` to user site-packages (Python binding)
+
+### 2. Install Python dependencies
+
+```bash
+sudo pip install -r requirements.txt --break-system-packages
 ```
 if PIP is not installed use
 ```bash
 sudo apt install python3-pip
 ```
-If got env error, use --break-system-packages parameter
 
 ## File Permissions
 
@@ -37,7 +50,7 @@ Add your user to the required groups for GPIO and serial port access:
 sudo usermod -aG gpio $USER
 sudo usermod -aG dialout $USER
 ```
-Log out and back in for group changes to take effect.
+**Reboot for group changes to take effect!!!**
 
 ### Check serial port permissions
 ```bash
@@ -55,10 +68,10 @@ sudo raspi-config
 # Check group membership
 groups
 
-# Test GPIO access
-python3 -c "import RPi.GPIO as GPIO; print('GPIO OK')"
+# Test HX711 library
+python3 -c "from HX711 import SimpleHX711; print('HX711 library OK')"
 
-# Test serial access
+# Test serial access, if you want to use serial connection
 python3 -c "import serial; s=serial.Serial('/dev/serial0', 115200); print('Serial OK'); s.close()"
 ```
 

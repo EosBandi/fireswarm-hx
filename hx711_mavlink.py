@@ -39,11 +39,11 @@ except ImportError:
     HAS_TERMIOS = False
 
 try:
-    import RPi.GPIO as GPIO
+    from HX711 import SimpleHX711, Options, ReadType, Mass, Value
+    HAS_HX711_LIB = True
 except ImportError:
-    # Mock GPIO for testing on non-Pi systems
-    print("WARNING: RPi.GPIO not available, using mock")
-    GPIO = None
+    print("WARNING: hx711-rpi-py not available, using mock HX711 driver")
+    HAS_HX711_LIB = False
 
 from pymavlink import mavutil
 from pymavlink.dialects.v20 import common as mavlink2  # noqa: F401 - side effect: ensures MAVLink v2
@@ -147,129 +147,135 @@ FUNC_CALIBRATE = 2
 
 
 class HX711:
-    """Driver for HX711 24-bit ADC for weight scales."""
+    """Driver for HX711 24-bit ADC for weight scales.
+
+    Uses the hx711-rpi-py C library bindings for reliable timing.
+    Falls back to mock values when the library is not available.
+    """
 
     def __init__(self, dout_pin, sck_pin, gain=128):
         self.dout_pin = dout_pin
         self.sck_pin = sck_pin
-        self.gain = gain
-        self.offset = 0
-        self.scale = 1.0
-        self._lock = threading.Lock()
+        self._offset = 0
+        self._scale = 1.0
+        self._hx = None
 
-        if GPIO:
-            GPIO.setmode(GPIO.BCM)
-            GPIO.setup(self.dout_pin, GPIO.IN)
-            GPIO.setup(self.sck_pin, GPIO.OUT)
-            GPIO.output(self.sck_pin, GPIO.LOW)
+        if HAS_HX711_LIB:
+            self._hx = SimpleHX711(dout_pin, sck_pin, 1, 0)
+            self._hx.setUnit(Mass.Unit.G)
 
-        # Set gain
-        self._set_gain(gain)
+    @property
+    def offset(self):
+        if self._hx is not None:
+            return int(self._hx.getOffset())
+        return self._offset
 
-    def _set_gain(self, gain):
-        """Set the gain (128, 64, or 32)."""
-        if gain == 128:
-            self._gain_pulses = 1
-        elif gain == 64:
-            self._gain_pulses = 3
-        elif gain == 32:
-            self._gain_pulses = 2
-        else:
-            self._gain_pulses = 1
+    @offset.setter
+    def offset(self, value):
+        self._offset = value
+        if self._hx is not None:
+            self._hx.setOffset(Value(int(value)))
 
-        # Perform a read to set the gain
-        self._read_raw()
+    @property
+    def scale(self):
+        if self._hx is not None:
+            return int(self._hx.getReferenceUnit())
+        return self._scale
 
-    def _wait_ready(self, timeout=1.0):
-        """Wait for HX711 to be ready."""
-        if not GPIO:
-            return True
-
-        start = time.time()
-        while GPIO.input(self.dout_pin) == GPIO.HIGH:
-            if time.time() - start > timeout:
-                return False
-            time.sleep(0.001)
-        return True
+    @scale.setter
+    def scale(self, value):
+        self._scale = value
+        if self._hx is not None:
+            self._hx.setReferenceUnit(Value(int(value)))
 
     def _read_raw(self):
-        """Read raw 24-bit value from HX711."""
-        if not GPIO:
-            # Return mock value for testing
+        """Read a single raw value from HX711."""
+        if self._hx is None:
             return 8388608 + int((time.time() % 10) * 1000)
-
-        with self._lock:
-            if not self._wait_ready():
-                return None
-
-            # Read 24 bits
-            value = 0
-            for _ in range(24):
-                GPIO.output(self.sck_pin, GPIO.HIGH)
-                value = (value << 1) | GPIO.input(self.dout_pin)
-                GPIO.output(self.sck_pin, GPIO.LOW)
-
-            # Set gain for next reading
-            for _ in range(self._gain_pulses):
-                GPIO.output(self.sck_pin, GPIO.HIGH)
-                GPIO.output(self.sck_pin, GPIO.LOW)
-
-            # Convert to signed value (24-bit two's complement)
-            if value & 0x800000:
-                value -= 0x1000000
-
-            return value
+        try:
+            return int(self._hx.read())
+        except Exception as e:
+            print(f"HX711 read error: {e}")
+            return None
 
     def read_average(self, samples=10):
         """Read average of multiple samples."""
-        values = []
-        for _ in range(samples):
-            val = self._read_raw()
-            if val is not None:
-                values.append(val)
-            time.sleep(0.01)
-
-        if not values:
+        if self._hx is None:
+            values = [self._read_raw() for _ in range(samples)]
+            values = [v for v in values if v is not None]
+            if not values:
+                return None
+            return sum(values) / len(values)
+        try:
+            return int(self._hx.read(Options(samples, ReadType.Average)))
+        except Exception as e:
+            print(f"HX711 read_average error: {e}")
             return None
-        return sum(values) / len(values)
 
     def get_weight(self, samples=3):
         """Get weight in calibrated units (grams)."""
-        raw = self.read_average(samples)
-        if raw is None:
+        if self._hx is None:
+            raw = self.read_average(samples)
+            if raw is None or self._scale == 0:
+                return None
+            return (raw - self._offset) / self._scale
+        try:
+            return float(self._hx.weight(samples))
+        except Exception as e:
+            print(f"HX711 get_weight error: {e}")
             return None
-        if self.scale == 0:
-            return None
-        return (raw - self.offset) / self.scale
 
     def tare(self, samples=20):
         """Tare the scale (set current reading as zero)."""
         print("Taring scale...")
-        raw = self.read_average(samples)
-        if raw is not None:
-            self.offset = raw
-            print(f"Tare complete. Offset: {self.offset}")
+        if self._hx is None:
+            raw = self.read_average(samples)
+            if raw is not None:
+                self._offset = raw
+                print(f"Tare complete. Offset: {self._offset}")
+                return True
+            return False
+        try:
+            self._hx.zero(Options(samples, ReadType.Median))
+            print(f"Tare complete. Offset: {int(self._hx.getOffset())}")
             return True
-        return False
+        except Exception as e:
+            print(f"Tare error: {e}")
+            return False
 
     def calibrate(self, known_weight, samples=20):
-        """
-        Calibrate the scale with a known weight.
+        """Calibrate the scale with a known weight.
 
         Args:
             known_weight: Weight in grams of the calibration object
         """
         print(f"Calibrating with {known_weight}g weight...")
-        raw = self.read_average(samples)
-        if raw is not None and known_weight != 0:
-            new_scale = (raw - self.offset) / known_weight
-            if new_scale == 0:
-                print("Calibration error: scale factor is zero")
+        if self._hx is None:
+            raw = self.read_average(samples)
+            if raw is not None and known_weight != 0:
+                new_scale = (raw - self._offset) / known_weight
+                if new_scale == 0:
+                    print("Calibration error: scale factor is zero")
+                    return False
+                self._scale = new_scale
+                print(f"Calibration complete. Scale factor: {self._scale}")
+                return True
+            return False
+        try:
+            raw = int(self._hx.read(Options(samples, ReadType.Average)))
+            current_offset = int(self._hx.getOffset())
+            if known_weight == 0:
                 return False
-            self.scale = new_scale
-            print(f"Calibration complete. Scale factor: {self.scale}")
+            new_ref_unit = int((raw - current_offset) / known_weight)
+            if new_ref_unit == 0:
+                print("Calibration error: reference unit is zero")
+                return False
+            self._hx.setReferenceUnit(Value(new_ref_unit))
+            print(f"Calibration complete. Scale factor: {new_ref_unit}")
             return True
-        return False
+        except Exception as e:
+            print(f"Calibration error: {e}")
+            return False
 
     def save_calibration(self, filepath):
         """Save calibration data to file."""
@@ -298,9 +304,13 @@ class HX711:
             return False
 
     def cleanup(self):
-        """Clean up GPIO resources."""
-        if GPIO:
-            GPIO.cleanup([self.dout_pin, self.sck_pin])
+        """Clean up resources."""
+        if self._hx is not None:
+            try:
+                self._hx.disconnect()
+            except Exception:
+                pass
+            self._hx = None
 
 
 class MAVLinkBridge:
